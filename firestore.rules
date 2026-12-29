@@ -1,0 +1,498 @@
+rules_version = '2';
+
+// =============================================================================
+// FinanceOS Firestore Security Rules — THE security boundary.
+//
+// Architecture note (Spark plan, client-only, no Cloud Functions):
+// All authorization happens here. The React app performs permission checks
+// only for UX convenience; these rules are what actually protects data.
+//
+// Model:
+//   users/{uid}                                   — user profile
+//   workspaces/{wsId}                             — tenant root
+//   workspaces/{wsId}/members/{uid}               — membership + permission snapshot
+//   workspaces/{wsId}/{collection}                — tenant financial data
+//
+// Principles enforced below:
+//   1. Deny by default (final catch-all).
+//   2. Every workspace-scoped read/write requires an active membership doc.
+//   3. Privileged actions require the permission snapshot on the member doc.
+//   4. Posted transactions are immutable: no update, no delete — corrections
+//      are new `reversal` transactions that reference the original.
+//   5. Users cannot grant themselves roles/permissions; only holders of
+//      `roles.manage` can change memberships, and OWNER-ness can only be
+//      touched by an OWNER.
+//   6. Audit logs are append-only: creator must be the actor, update/delete
+//      denied for everyone.
+//   7. Cross-tenant references are validated (workspaceId fields must match
+//      the parent workspace path).
+//   8. Field types and bounds are validated to keep documents well-formed.
+//   9. Server timestamps: createdAt/joinedAt/acceptedAt must equal request.time
+//      (client writes with serverTimestamp()), preventing backdating.
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------------
+    // Helper functions
+    // ---------------------------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Membership doc for the caller in workspace wsId (rules cache this get()).
+    function memberDoc(wsId) {
+      return get(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
+    }
+
+    function isMember(wsId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
+    }
+
+    function isActiveMember(wsId) {
+      return isSignedIn() && memberDoc(wsId).data.status == 'active';
+    }
+
+    // Permission check against the member's permission snapshot.
+    function hasPermission(wsId, permission) {
+      return isActiveMember(wsId) && permission in memberDoc(wsId).data.permissionKeys;
+    }
+
+    function isOwner(wsId) {
+      return hasPermission(wsId, 'workspace.delete');
+    }
+
+    // Validators.
+    function isNonEmptyString(v) {
+      return v is string && v.size() > 0 && v.size() <= 500;
+    }
+    function isShortString(v, maxLen) {
+      return v is string && v.size() > 0 && v.size() <= maxLen;
+    }
+    function isIsoDate(v) {
+      return v is string && v.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+    function isMoney(v) {
+      return v is int && v >= -9000000000000 && v <= 9000000000000;
+    }
+    function isNonNegativeMoney(v) {
+      return v is int && v >= 0 && v <= 9000000000000;
+    }
+    function isServerNow(v) {
+      return v is timestamp && v == request.time;
+    }
+    function isOptionalServerNow(data, field) {
+      return !(field in data) || data[field] == null || isServerNow(data[field]);
+    }
+
+    // ---------------------------------------------------------------------
+    // users/{uid} — profile
+    // ---------------------------------------------------------------------
+
+    match /users/{uid} {
+      allow get: if isSelf(uid);
+      allow list: if false;
+      allow create: if isSelf(uid)
+        && request.resource.data.uid == uid
+        && isNonEmptyString(request.resource.data.displayName)
+        && isServerNow(request.resource.data.createdAt)
+        && (!('email' in request.resource.data) || request.resource.data.email is string)
+        && (!('workspaceIds' in request.resource.data) || request.resource.data.workspaceIds is list);
+      allow update: if isSelf(uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+             ['displayName', 'email', 'photoURL', 'defaultWorkspaceId', 'workspaceIds', 'preferences', 'updatedAt'])
+        && isOptionalServerNow(request.resource.data, 'updatedAt');
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------------
+    // workspaces/{wsId} — tenant root
+    // ---------------------------------------------------------------------
+
+    match /workspaces/{wsId} {
+      // Membership-scoped single reads only; listing all workspaces is denied
+      // to prevent cross-tenant enumeration. Clients discover their workspaces
+      // from users/{uid}.workspaceIds.
+      allow get: if isMember(wsId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdBy == request.auth.uid
+        && isShortString(request.resource.data.name, 120)
+        && isShortString(request.resource.data.currency, 8)
+        && isServerNow(request.resource.data.createdAt);
+      allow update: if hasPermission(wsId, 'workspace.manage')
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+             ['name', 'currency', 'updatedAt', 'memberCount', 'settings'])
+        && isOptionalServerNow(request.resource.data, 'updatedAt');
+      // Deleting a workspace is reserved for the owner.
+      allow delete: if isOwner(wsId);
+
+      // -------------------------------------------------------------------
+      // members/{uid} — membership + permission snapshot
+      // -------------------------------------------------------------------
+      match /members/{uid} {
+        allow get, list: if isMember(wsId);
+
+        allow create: if isSignedIn()
+          && request.resource.data.uid == uid
+          && request.resource.data.roleId is string
+          && request.resource.data.permissionKeys is list
+          && request.resource.data.status == 'active'
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.joinedAt)
+          && request.resource.data.createdAt == request.resource.data.joinedAt
+          && (
+            // Case A: workspace creator bootstrapping themselves as OWNER —
+            // only possible while the workspace doc does not exist yet (the
+            // workspace + owner member are written in the same batch).
+            (!exists(/databases/$(database)/documents/workspaces/$(wsId))
+             && request.resource.data.roleId == 'OWNER')
+            ||
+            // Case B: accepting an invitation — membership fields must exactly
+            // match what the inviter stored on the invitation document.
+            (request.resource.data.inviteId is string
+             && request.resource.data.inviteId.size() > 0
+             && get(/databases/$(database)/documents/workspaces/$(wsId)/invitations/$(request.resource.data.inviteId)).data.status == 'pending'
+             && request.resource.data.roleId == get(/databases/$(database)/documents/workspaces/$(wsId)/invitations/$(request.resource.data.inviteId)).data.roleId
+             && request.resource.data.permissionKeys == get(/databases/$(database)/documents/workspaces/$(wsId)/invitations/$(request.resource.data.inviteId)).data.permissionKeys
+             && request.resource.data.uid == request.auth.uid)
+            ||
+            // Case C: a member with members.invite adds a user directly.
+            (request.resource.data.uid == request.auth.uid
+             && hasPermission(wsId, 'members.invite')
+             && request.resource.data.roleId in ['ADMIN', 'ACCOUNTANT', 'MANAGER', 'STAFF', 'VIEWER'])
+          );
+
+        // Updates:
+        // - self-update of profile-ish fields only;
+        // - role/permission changes only by roles.manage holders; OWNER-ness
+        //   only touchable by an OWNER.
+        allow update: if isMember(wsId) && (
+          (
+            request.auth.uid == uid
+            && request.resource.data.uid == resource.data.uid
+            && request.resource.data.roleId == resource.data.roleId
+            && request.resource.data.permissionKeys == resource.data.permissionKeys
+            && request.resource.data.status == resource.data.status
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['displayName', 'photoURL', 'lastSeenAt'])
+          )
+          || (
+            hasPermission(wsId, 'roles.manage')
+            && request.resource.data.uid == resource.data.uid
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.createdBy == resource.data.createdBy
+            && request.resource.data.joinedAt == resource.data.joinedAt
+            && request.resource.data.inviteId == resource.data.inviteId
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+                 ['roleId', 'permissionKeys', 'status', 'updatedAt'])
+            && request.resource.data.roleId is string
+            && request.resource.data.permissionKeys is list
+            // If the change affects OWNER-ness, the caller must be an OWNER.
+            && ((resource.data.roleId == 'OWNER' || request.resource.data.roleId == 'OWNER')
+                  ? isOwner(wsId) : true)
+          )
+        );
+
+        // Removal rules:
+        // - members.remove holders may remove non-OWNER members;
+        // - any member may remove themselves (leave workspace).
+        allow delete: if (
+          (hasPermission(wsId, 'members.remove') && resource.data.roleId != 'OWNER')
+          || request.auth.uid == uid
+        );
+      }
+
+      // -------------------------------------------------------------------
+      // invitations/{inviteId} — pending workspace invitations
+      // -------------------------------------------------------------------
+      match /invitations/{inviteId} {
+        // Knowing the unguessable invitation id is the authorization to read a
+        // pending invitation (invitee opens their personal invite link).
+        allow get: if isSignedIn() && (resource.data.status == 'pending' || isMember(wsId));
+        allow list: if hasPermission(wsId, 'members.invite');
+
+        allow create: if hasPermission(wsId, 'members.invite')
+          && request.resource.data.workspaceId == wsId
+          && isNonEmptyString(request.resource.data.email)
+          && request.resource.data.roleId in ['ADMIN', 'ACCOUNTANT', 'MANAGER', 'STAFF', 'VIEWER']
+          && request.resource.data.permissionKeys is list
+          && request.resource.data.status == 'pending'
+          && request.resource.data.invitedBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+
+        // Accepting: only a pending invitation can be accepted, and the
+        // acceptor must set themselves as acceptedBy. Inviters may revoke.
+        allow update: if (
+          resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'acceptedBy', 'acceptedAt'])
+          && request.resource.data.status == 'accepted'
+          && request.resource.data.acceptedBy == request.auth.uid
+          && isServerNow(request.resource.data.acceptedAt)
+        ) || (
+          hasPermission(wsId, 'members.invite')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'revokedAt'])
+          && request.resource.data.status == 'revoked'
+        );
+
+        allow delete: if hasPermission(wsId, 'members.invite');
+      }
+
+      // -------------------------------------------------------------------
+      // accounts/{accountId} — financial accounts (archive-only, no delete)
+      // -------------------------------------------------------------------
+      match /accounts/{accountId} {
+        allow get, list: if hasPermission(wsId, 'accounts.read');
+        allow create: if hasPermission(wsId, 'accounts.manage')
+          && request.resource.data.workspaceId == wsId
+          && isShortString(request.resource.data.name, 120)
+          && request.resource.data.kind in ['cash', 'bank', 'wallet', 'credit_card', 'loan', 'liability', 'receivable_loan', 'investment', 'asset']
+          && isShortString(request.resource.data.currency, 8)
+          && isNonNegativeMoney(request.resource.data.openingBalanceMinor)
+          && request.resource.data.archived == false
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+        // Archiving/rename allowed; identity fields immutable; delete forbidden.
+        allow update: if hasPermission(wsId, 'accounts.manage')
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.kind == resource.data.kind
+          && request.resource.data.currency == resource.data.currency
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.id == resource.data.id;
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // transactions/{txId} — the immutable financial ledger
+      // -------------------------------------------------------------------
+      match /transactions/{txId} {
+        allow get, list: if hasPermission(wsId, 'transactions.read');
+
+        // A transaction is created already posted and can never be edited or
+        // removed afterwards. Corrections = new reversal entries.
+        allow create: if hasPermission(wsId, 'transactions.create')
+          && request.resource.data.workspaceId == wsId
+          && request.resource.data.status == 'posted'
+          && request.resource.data.type in ['opening_balance', 'income', 'expense', 'transfer', 'refund', 'loan_received', 'loan_given', 'loan_repayment_made', 'loan_repayment_received', 'credit_card_purchase', 'credit_card_payment', 'investment_buy', 'investment_sell', 'asset_acquisition', 'asset_disposal', 'reversal']
+          && isIsoDate(request.resource.data.date)
+          && isShortString(request.resource.data.currency, 8)
+          && request.resource.data.lines is list
+          && request.resource.data.lines.size() > 0
+          && request.resource.data.lines.size() <= 50
+          && request.resource.data.lines.hasOnly(['accountId', 'effect', 'amountMinor', 'role'])
+          && request.resource.data.lines.every(line,
+               isShortString(line.accountId, 150)
+               && line.effect in [1, -1]
+               && isNonNegativeMoney(line.amountMinor)
+               && line.role in ['opening', 'income', 'expense', 'refund', 'transfer', 'fee', 'interest_income', 'interest_expense', 'realized_gain', 'realized_loss', 'loan_principal_in', 'loan_principal_out', 'receivable_out', 'receivable_in', 'liability', 'liability_payment', 'receivable', 'investment', 'asset']
+             )
+          && request.resource.data.classification is map
+          && request.resource.data.classification.keys().hasOnly([
+               'incomeMinor', 'expenseMinor', 'taxMinor', 'refundMinor', 'feeMinor',
+               'interestExpenseMinor', 'interestIncomeMinor', 'realizedGainMinor',
+               'realizedLossMinor', 'transferVolumeMinor', 'loanPrincipalInMinor',
+               'loanPrincipalOutMinor'
+             ])
+          && request.resource.data.classification.values().all(value, isMoney(value))
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt)
+          && (!('note' in request.resource.data) || (request.resource.data.note is string && request.resource.data.note.size() <= 1000))
+          && (!('categoryId' in request.resource.data) || isShortString(request.resource.data.categoryId, 150))
+          && (!('accountIds' in request.resource.data) ||
+               (request.resource.data.accountIds is list
+                && request.resource.data.accountIds.size() <= 60
+                && request.resource.data.accountIds.every(id, isShortString(id, 150))))
+          // Reversal transactions must reference an existing posted original
+          // (verified by rules), and reversals cannot be reversed.
+          && (
+            request.resource.data.type != 'reversal'
+            || (
+              'reversalOf' in request.resource.data
+              && exists(/databases/$(database)/documents/workspaces/$(wsId)/transactions/$(request.resource.data.reversalOf))
+              && get(/databases/$(database)/documents/workspaces/$(wsId)/transactions/$(request.resource.data.reversalOf)).data.type != 'reversal'
+              && get(/databases/$(database)/documents/workspaces/$(wsId)/transactions/$(request.resource.data.reversalOf)).data.status == 'posted'
+            )
+          );
+
+        // Posted ledger entries are immutable.
+        allow update: if false;
+        // Posted ledger entries cannot be deleted — use reversals.
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // idempotency/{key} — duplicate-submission protection
+      // Written atomically in the SAME batch as the transaction it guards.
+      // A replayed batch fails because the key document already exists
+      // (create-on-existing fails; update/delete are forbidden).
+      // -------------------------------------------------------------------
+      match /idempotency/{key} {
+        allow get: if isMember(wsId);
+        allow list: if false;
+        allow create: if hasPermission(wsId, 'transactions.create')
+          && request.resource.data.workspaceId == wsId
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt)
+          && (!('transactionId' in request.resource.data) || isShortString(request.resource.data.transactionId, 150));
+        allow update, delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // categories/{categoryId} and ledgers/{ledgerId}
+      // Display labels are customizable; archive (never delete) keeps history.
+      // -------------------------------------------------------------------
+      match /categories/{categoryId} {
+        allow get, list: if hasPermission(wsId, 'categories.read');
+        allow create: if hasPermission(wsId, 'categories.manage')
+          && request.resource.data.workspaceId == wsId
+          && isShortString(request.resource.data.name, 120)
+          && request.resource.data.kind in ['income', 'expense', 'both']
+          && request.resource.data.archived == false
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+        allow update: if hasPermission(wsId, 'categories.manage')
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.kind == resource.data.kind
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['name', 'archived', 'updatedAt', 'subcategories']);
+        allow delete: if false;
+      }
+
+      match /ledgers/{ledgerId} {
+        allow get, list: if hasPermission(wsId, 'categories.read');
+        allow create: if hasPermission(wsId, 'categories.manage')
+          && request.resource.data.workspaceId == wsId
+          && isShortString(request.resource.data.name, 120)
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+        allow update: if hasPermission(wsId, 'categories.manage')
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['name', 'archived', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // budgets/{budgetId}
+      // -------------------------------------------------------------------
+      match /budgets/{budgetId} {
+        allow get, list: if hasPermission(wsId, 'budgets.read');
+        allow create: if hasPermission(wsId, 'budgets.manage')
+          && request.resource.data.workspaceId == wsId
+          && isShortString(request.resource.data.name, 120)
+          && isNonNegativeMoney(request.resource.data.amountMinor)
+          && isIsoDate(request.resource.data.periodMonth + '-01')
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+        allow update: if hasPermission(wsId, 'budgets.manage')
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['name', 'amountMinor', 'categoryId', 'archived', 'updatedAt', 'note']);
+        allow delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // auditLogs/{eventId} — append-only, actor-bound
+      // -------------------------------------------------------------------
+      match /auditLogs/{eventId} {
+        allow get, list: if hasPermission(wsId, 'audit.read');
+        allow create: if isActiveMember(wsId)
+          && request.resource.data.workspaceId == wsId
+          && request.resource.data.actorId == request.auth.uid
+          && isShortString(request.resource.data.action, 100)
+          && isServerNow(request.resource.data.createdAt)
+          && (!('targetType' in request.resource.data) || isShortString(request.resource.data.targetType, 100))
+          && (!('targetId' in request.resource.data) || isShortString(request.resource.data.targetId, 150))
+          && (!('summary' in request.resource.data) || request.resource.data.summary is string)
+          && (!('summary' in request.resource.data) || request.resource.data.summary.size() <= 500);
+        allow update, delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // notifications/{notificationId} — in-app reminders (user-scoped)
+      // -------------------------------------------------------------------
+      match /notifications/{notificationId} {
+        allow get, list: if isSignedIn() && resource.data.uid == request.auth.uid;
+        allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid
+          && isShortString(request.resource.data.title, 200)
+          && isServerNow(request.resource.data.createdAt);
+        allow update: if isSignedIn() && resource.data.uid == request.auth.uid
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt'])
+          && isOptionalServerNow(request.resource.data, 'readAt')
+          && isOptionalServerNow(request.resource.data, 'updatedAt');
+        allow delete: if isSignedIn() && resource.data.uid == request.auth.uid;
+      }
+
+      // -------------------------------------------------------------------
+      // journalEntries/{entryId} — double-entry journal foundation
+      // -------------------------------------------------------------------
+      match /journalEntries/{entryId} {
+        allow get, list: if hasPermission(wsId, 'transactions.read');
+        allow create: if hasPermission(wsId, 'transactions.create')
+          && request.resource.data.workspaceId == wsId
+          && isIsoDate(request.resource.data.date)
+          && request.resource.data.lines is list
+          && request.resource.data.lines.size() >= 2
+          && request.resource.data.lines.size() <= 100
+          && request.resource.data.lines.every(line,
+               isShortString(line.accountId, 150)
+               && line.effect in [1, -1]
+               && isNonNegativeMoney(line.amountMinor))
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+        allow update, delete: if false;
+      }
+
+      // -------------------------------------------------------------------
+      // Tenant collection groups for current and future financial modules.
+      // Member read; privileged create/update; delete of financial records
+      // stays forbidden everywhere. Keeping these matchers explicit preserves
+      // the deny-by-default boundary as modules land.
+      // -------------------------------------------------------------------
+      match /{tenantCollection}/{docId} {
+        allow get, list: if hasPermission(wsId, 'transactions.read')
+          && tenantCollection in ['goals', 'loans', 'loanPayments', 'investments', 'investmentTransactions', 'assets', 'liabilities', 'receivables', 'payables', 'bills', 'subscriptions', 'recurring', 'insurance', 'taxRecords', 'customFieldDefinitions', 'reports', 'documents'];
+
+        allow create: if hasPermission(wsId, 'transactions.create')
+          && tenantCollection in ['goals', 'loans', 'loanPayments', 'investments', 'investmentTransactions', 'assets', 'liabilities', 'receivables', 'payables', 'bills', 'subscriptions', 'recurring', 'insurance', 'taxRecords', 'documents']
+          && request.resource.data.workspaceId == wsId
+          && request.resource.data.createdBy == request.auth.uid
+          && isServerNow(request.resource.data.createdAt);
+
+        allow update: if hasPermission(wsId, 'transactions.create')
+          && tenantCollection in ['goals', 'loans', 'loanPayments', 'investments', 'investmentTransactions', 'assets', 'liabilities', 'receivables', 'payables', 'bills', 'subscriptions', 'recurring', 'insurance', 'taxRecords']
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Default deny — anything not matched above is forbidden.
+    // ---------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

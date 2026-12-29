@@ -88,10 +88,9 @@ export function fromMajor(major: number, code: CurrencyCode = DEFAULT_CURRENCY):
   if (!Number.isFinite(major)) {
     throw new MoneyError("Amount must be finite", "NOT_FINITE");
   }
-  const meta = getCurrency(code);
   // Number#toString avoids the toFixed float truncation issue for decimals
   // such as 1.005; exponent-notation values are rejected by the parser.
-  return parseAmountToMinor(major.toString(), code, { allowExponent: false });
+  return parseAmountToMinor(major.toString(), code);
 }
 
 /** Converts minor units to a plain major-unit decimal string, e.g. 123456 -> "1234.56". */

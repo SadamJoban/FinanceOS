@@ -25,7 +25,6 @@ import type {
   TransactionInput,
   TransactionType,
 } from "@/types";
-import { assertSafeAmount } from "./money";
 
 export class AccountingError extends Error {
   constructor(

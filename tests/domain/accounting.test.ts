@@ -283,7 +283,6 @@ describe("Reversal semantics (posted records are immutable)", () => {
   });
 
   it("rejects reversing a reversal or a draft", () => {
-    const bank = makeAccount("bank", "bank");
     const reversalTx: LedgerTransaction = post("t1", { type: "income", accountId: "bank", amountMinor: R(1), date: D }, { type: "reversal" });
     expect(() => buildReversalLines(reversalTx)).toThrow(AccountingError);
     const draft = post("t2", { type: "expense", accountId: "bank", amountMinor: R(1), date: D }, { status: "draft" });
@@ -397,7 +396,6 @@ describe("Status filtering and category totals", () => {
   });
 
   it("archived categories keep their historical totals (custom categories never break history)", () => {
-    const bank = makeAccount("bank", "bank");
     const txs = [
       post("t1", { type: "expense", accountId: "bank", amountMinor: R(300), date: D, categoryId: "cat-dining" }),
       post("t2", { type: "expense", accountId: "bank", amountMinor: R(200), date: D, categoryId: "cat-dining" }),
