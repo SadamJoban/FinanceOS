@@ -44,6 +44,8 @@ export interface PostTransactionArgs {
   workspaceId: string;
   input: TransactionInput;
   actor: Actor;
+  /** ISO 4217 currency of the workspace. */
+  currency: string;
   /** Stable per-intent key; the same key never posts twice. */
   idempotencyKey?: string;
 }
@@ -61,7 +63,7 @@ function transactionDocData(args: PostTransactionArgs): Record<string, unknown> 
     type: built.type,
     status: "posted" as const,
     date: args.input.date,
-    currency: "INR",
+    currency: args.currency,
     note: args.input.note,
     categoryId: args.input.categoryId,
     lines: built.lines,

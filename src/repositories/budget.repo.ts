@@ -100,6 +100,14 @@ export async function listBudgetsForMonth(wsId: string, periodMonth: string): Pr
   return result;
 }
 
+export async function listAllBudgets(wsId: string): Promise<BudgetRecord[]> {
+  const { db } = getFirebase();
+  const snap = await getDocs(collection(db, "workspaces", wsId, "budgets"));
+  const result: BudgetRecord[] = [];
+  snap.forEach((d) => result.push(mapBudget(d.id, d.data() as BudgetDocData)));
+  return result;
+}
+
 export function observeBudgets(
   wsId: string,
   onData: (budgets: BudgetRecord[]) => void,

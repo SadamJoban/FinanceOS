@@ -3,13 +3,15 @@ import react from "@vitejs/plugin-react";
 import path from "node:path";
 
 // GitHub Pages project-sites are served from a sub-path equal to the repo name.
-// We default the base path to "/FinanceOS/" (repository name) and allow override
-// via VITE_BASE_PATH. For local dev and custom domains the empty string works.
-const base = process.env.VITE_BASE_PATH ?? "/FinanceOS/";
-
-export default defineConfig({
-  base,
+// Builds default to "/FinanceOS/" (override with VITE_BASE_PATH); the dev
+// server serves from "/" so sandbox previews and local dev work at the root.
+export default defineConfig(({ command }) => ({
+  base: command === "build" ? (process.env.VITE_BASE_PATH ?? "/FinanceOS/") : "/",
   plugins: [react()],
+  server: {
+    // Dev-only: allow the sandbox preview host. Production is static hosting.
+    allowedHosts: true,
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
@@ -18,7 +20,16 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
-    chunkSizeWarningLimit: 1500,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          vendor: ["react", "react-dom", "react-router-dom"],
+          firebase: ["firebase/app", "firebase/auth", "firebase/firestore", "firebase/app-check"],
+          charts: ["recharts"],
+        },
+      },
+    },
   },
   test: {
     globals: true,
@@ -31,4 +42,4 @@ export default defineConfig({
       include: ["src/domain/**"],
     },
   },
-});
+}));
