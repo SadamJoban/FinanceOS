@@ -41,3 +41,4 @@ ui-debug.log
 
 # Local emulator data
 .firebase/**
+tsconfig.tsbuildinfo
