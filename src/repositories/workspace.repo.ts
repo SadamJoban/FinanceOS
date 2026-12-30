@@ -1,0 +1,186 @@
+/**
+ * Workspace repository — tenant lifecycle. Creating a workspace writes the
+ * workspace doc, the OWNER membership, the user profile link, and the audit
+ * event in ONE atomic batch (rules rely on the workspace doc not existing
+ * when the owner membership is created in the same batch).
+ */
+
+import {
+  arrayUnion,
+  collection,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from "firebase/firestore";
+import { getFirebase } from "@/lib/firebase";
+import { newId } from "@/domain/id";
+import { permissionsForRole } from "@/types/security";
+import { tsToIso } from "@/services/mapper";
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  ownerId: string;
+  currency: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+function mapWorkspace(id: string, data: Record<string, unknown>): WorkspaceRecord {
+  return {
+    id,
+    name: data.name as string,
+    ownerId: data.ownerId as string,
+    currency: data.currency as string,
+    createdBy: data.createdBy as string,
+    createdAt: tsToIso(data.createdAt) ?? "",
+    updatedAt: tsToIso(data.updatedAt),
+  };
+}
+
+export async function fetchWorkspace(wsId: string): Promise<WorkspaceRecord | null> {
+  const { db } = getFirebase();
+  const snap = await getDoc(doc(db, "workspaces", wsId));
+  if (!snap.exists()) return null;
+  return mapWorkspace(wsId, snap.data());
+}
+
+export async function fetchWorkspaces(ids: string[]): Promise<WorkspaceRecord[]> {
+  const results = await Promise.all(ids.map((id) => fetchWorkspace(id)));
+  return results.filter((ws): ws is WorkspaceRecord => ws !== null);
+}
+
+export interface CreateWorkspaceArgs {
+  uid: string;
+  displayName: string;
+  photoURL?: string | null;
+  name: string;
+  currency: string;
+}
+
+export async function createWorkspace(args: CreateWorkspaceArgs): Promise<string> {
+  const { db } = getFirebase();
+  const wsId = newId("ws");
+  const now = serverTimestamp();
+  const batch = writeBatch(db);
+
+  const wsRef = doc(db, "workspaces", wsId);
+  const workspaceData: Record<string, unknown> = {
+    name: args.name,
+    ownerId: args.uid,
+    currency: args.currency,
+    createdBy: args.uid,
+    createdAt: now,
+    memberCount: 1,
+  };
+  batch.set(wsRef, workspaceData);
+
+  const memberRef = doc(db, "workspaces", wsId, "members", args.uid);
+  batch.set(memberRef, {
+    uid: args.uid,
+    displayName: args.displayName,
+    photoURL: args.photoURL ?? null,
+    roleId: "OWNER",
+    permissionKeys: permissionsForRole("OWNER"),
+    status: "active",
+    joinedAt: now,
+    createdAt: now,
+    createdBy: args.uid,
+  });
+
+  const userRef = doc(db, "users", args.uid);
+  batch.update(userRef, {
+    workspaceIds: arrayUnion(wsId),
+    defaultWorkspaceId: wsId,
+    updatedAt: serverTimestamp(),
+  });
+
+  const auditRef = doc(db, "workspaces", wsId, "auditLogs", newId("audit"));
+  batch.set(auditRef, {
+    workspaceId: wsId,
+    actorId: args.uid,
+    action: "workspace.created",
+    targetType: "workspace",
+    targetId: wsId,
+    summary: `Workspace "${args.name}" created`,
+    createdAt: now,
+  });
+
+  await batch.commit();
+  return wsId;
+}
+
+export async function renameWorkspace(
+  wsId: string,
+  uid: string,
+  name: string,
+): Promise<void> {
+  const { db } = getFirebase();
+  await updateDoc(doc(db, "workspaces", wsId), {
+    name,
+    updatedAt: serverTimestamp(),
+  });
+  await writeAuditEvent(wsId, uid, "workspace.renamed", "workspace", wsId, `Renamed to "${name}"`);
+}
+
+/**
+ * Appends an audit event. Used standalone (fire-and-forget with error
+ * capture) and inside larger batches by other repositories.
+ */
+export async function writeAuditEvent(
+  wsId: string,
+  actorId: string,
+  action: string,
+  targetType: string,
+  targetId: string,
+  summary: string,
+): Promise<void> {
+  const { db } = getFirebase();
+  await setDoc(doc(db, "workspaces", wsId, "auditLogs", newId("audit")), {
+    workspaceId: wsId,
+    actorId,
+    action,
+    targetType,
+    targetId,
+    summary,
+    createdAt: serverTimestamp(),
+  });
+}
+
+/** Adds an audit event to an existing batch (same atomic commit). */
+export function addAuditToBatch(
+  batch: ReturnType<typeof writeBatch>,
+  wsId: string,
+  actorId: string,
+  action: string,
+  targetType: string,
+  targetId: string,
+  summary: string,
+): void {
+  const { db } = getFirebase();
+  batch.set(doc(db, "workspaces", wsId, "auditLogs", newId("audit")), {
+    workspaceId: wsId,
+    actorId,
+    action,
+    targetType,
+    targetId,
+    summary,
+    createdAt: serverTimestamp(),
+  });
+}
+
+export function workspaceColRef(wsId: string, sub: string) {
+  const { db } = getFirebase();
+  return collection(db, "workspaces", wsId, sub);
+}
+
+export function workspaceDocRef(wsId: string, sub: string, id: string) {
+  const { db } = getFirebase();
+  return doc(db, "workspaces", wsId, sub, id);
+}
+
+export { setDoc };
