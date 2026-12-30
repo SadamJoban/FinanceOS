@@ -11,7 +11,7 @@ import {
 } from "firebase/firestore";
 import { getFirebase } from "@/lib/firebase";
 import { addAuditToBatch, workspaceDocRef } from "./workspace.repo";
-import { tsToIso } from "@/services/mapper";
+import { tsToIso, stripUndefined } from "@/services/mapper";
 
 export interface BudgetRecord {
   id: string;
@@ -70,18 +70,21 @@ export async function setBudget(args: SetBudgetArgs): Promise<string> {
   const { db } = getFirebase();
   const budgetId = `${args.periodMonth}_${args.categoryId ?? "overall"}`;
   const batch = writeBatch(db);
-  batch.set(workspaceDocRef(args.workspaceId, "budgets", budgetId), {
-    workspaceId: args.workspaceId,
-    name: args.name,
-    categoryId: args.categoryId,
-    amountMinor: args.amountMinor,
-    periodMonth: args.periodMonth,
-    note: args.note,
-    archived: false,
-    createdBy: args.actorUid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  batch.set(
+    workspaceDocRef(args.workspaceId, "budgets", budgetId),
+    stripUndefined({
+      workspaceId: args.workspaceId,
+      name: args.name,
+      categoryId: args.categoryId,
+      amountMinor: args.amountMinor,
+      periodMonth: args.periodMonth,
+      note: args.note,
+      archived: false,
+      createdBy: args.actorUid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }),
+  );
   addAuditToBatch(batch, args.workspaceId, args.actorUid, "budget.set", "budget", budgetId,
     `Budget "${args.name}" for ${args.periodMonth} set to ${args.amountMinor}`);
   await batch.commit();

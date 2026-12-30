@@ -6,7 +6,7 @@ import { newId } from "@/domain/id";
 import type { AccountKind, FinancialAccount } from "@/types";
 import { addAuditToBatch, writeAuditEvent, workspaceDocRef } from "./workspace.repo";
 import { writeBatch, getDocs, collection, doc, updateDoc } from "firebase/firestore";
-import { accountFromDoc, type AccountDocData } from "@/services/mapper";
+import { accountFromDoc, stripUndefined, type AccountDocData } from "@/services/mapper";
 
 export interface CreateAccountArgs {
   workspaceId: string;
@@ -22,18 +22,21 @@ export async function createAccount(args: CreateAccountArgs): Promise<string> {
   const { db } = getFirebase();
   const accountId = newId("acc");
   const batch = writeBatch(db);
-  batch.set(workspaceDocRef(args.workspaceId, "accounts", accountId), {
-    workspaceId: args.workspaceId,
-    id: accountId,
-    name: args.name,
-    kind: args.kind,
-    currency: args.currency,
-    openingBalanceMinor: args.openingBalanceMinor,
-    note: args.note,
-    archived: false,
-    createdBy: args.actorUid,
-    createdAt: serverTimestamp(),
-  });
+  batch.set(
+    workspaceDocRef(args.workspaceId, "accounts", accountId),
+    stripUndefined({
+      workspaceId: args.workspaceId,
+      id: accountId,
+      name: args.name,
+      kind: args.kind,
+      currency: args.currency,
+      openingBalanceMinor: args.openingBalanceMinor,
+      note: args.note,
+      archived: false,
+      createdBy: args.actorUid,
+      createdAt: serverTimestamp(),
+    }),
+  );
   addAuditToBatch(
     batch,
     args.workspaceId,

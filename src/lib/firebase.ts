@@ -12,7 +12,7 @@
 
 import { initializeApp, type FirebaseApp } from "firebase/app";
 import { getAuth, connectAuthEmulator, type Auth } from "firebase/auth";
-import { getFirestore, connectFirestoreEmulator, type Firestore } from "firebase/firestore";
+import { connectFirestoreEmulator, initializeFirestore, type Firestore } from "firebase/firestore";
 import { initializeAppCheck, ReCaptchaV3Provider, type AppCheck } from "firebase/app-check";
 
 export class FirebaseConfigError extends Error {
@@ -64,7 +64,10 @@ export function getFirebase(): FirebaseContext {
   });
 
   const auth = getAuth(app);
-  const db = getFirestore(app);
+  // ignoreUndefinedProperties: optional fields left empty (note, categoryId…)
+  // are `undefined` in JS; Firestore must OMIT them instead of throwing.
+  // Rules guard with !('field' in data), so omission is the correct semantics.
+  const db = initializeFirestore(app, { ignoreUndefinedProperties: true });
 
   // Local emulator support for rules/integration testing (never in production).
   if (import.meta.env.VITE_USE_FIREBASE_EMULATORS === "true") {

@@ -32,7 +32,7 @@ import {
 } from "@/domain/accounting";
 import { formatMoney } from "@/domain/money";
 import type { TransactionInput, LedgerTransaction } from "@/types";
-import { transactionFromDoc, type TransactionDocData } from "@/services/mapper";
+import { transactionFromDoc, stripUndefined, type TransactionDocData } from "@/services/mapper";
 import { addAuditToBatch } from "./workspace.repo";
 
 export interface Actor {
@@ -75,7 +75,7 @@ function transactionDocData(args: PostTransactionArgs): Record<string, unknown> 
     createdBy: args.actor.uid,
     createdAt: serverTimestamp(),
   };
-  return data;
+  return stripUndefined(data);
 }
 
 const TYPE_LABELS: Record<string, string> = {
@@ -165,20 +165,23 @@ export async function reverseTransaction(args: {
   const total = reversalLines.reduce((sum, l) => sum + l.amountMinor, 0);
 
   const batch = writeBatch(db);
-  batch.set(reversalRef, {
-    workspaceId: args.workspaceId,
-    type: "reversal",
-    status: "posted",
-    date: new Date().toISOString().slice(0, 10),
-    currency: original.currency,
-    note: args.reason ?? `Reversal of ${TYPE_LABELS[original.type] ?? original.type}`,
-    lines: reversalLines,
-    classification: mirrorClassification(original.classification),
-    accountIds: [...new Set(reversalLines.map((l) => l.accountId))],
-    reversalOf: args.originalTransactionId,
-    createdBy: args.actor.uid,
-    createdAt: serverTimestamp(),
-  });
+  batch.set(
+    reversalRef,
+    stripUndefined({
+      workspaceId: args.workspaceId,
+      type: "reversal",
+      status: "posted",
+      date: new Date().toISOString().slice(0, 10),
+      currency: original.currency,
+      note: args.reason ?? `Reversal of ${TYPE_LABELS[original.type] ?? original.type}`,
+      lines: reversalLines,
+      classification: mirrorClassification(original.classification),
+      accountIds: [...new Set(reversalLines.map((l) => l.accountId))],
+      reversalOf: args.originalTransactionId,
+      createdBy: args.actor.uid,
+      createdAt: serverTimestamp(),
+    }),
+  );
   addAuditToBatch(
     batch,
     args.workspaceId,

@@ -19,7 +19,7 @@ import { getFirebase } from "@/lib/firebase";
 import { newId } from "@/domain/id";
 import { DEFAULT_CATEGORY_SEED } from "@/lib/defaultCategories";
 import { permissionsForRole } from "@/types/security";
-import { tsToIso } from "@/services/mapper";
+import { tsToIso, stripUndefined } from "@/services/mapper";
 
 export interface WorkspaceRecord {
   id: string;
@@ -78,20 +78,23 @@ export async function createWorkspace(args: CreateWorkspaceArgs): Promise<string
     createdAt: now,
     memberCount: 1,
   };
-  batch.set(wsRef, workspaceData);
+  batch.set(wsRef, stripUndefined(workspaceData));
 
   const memberRef = doc(db, "workspaces", wsId, "members", args.uid);
-  batch.set(memberRef, {
-    uid: args.uid,
-    displayName: args.displayName,
-    photoURL: args.photoURL ?? null,
-    roleId: "OWNER",
-    permissionKeys: permissionsForRole("OWNER"),
-    status: "active",
-    joinedAt: now,
-    createdAt: now,
-    createdBy: args.uid,
-  });
+  batch.set(
+    memberRef,
+    stripUndefined({
+      uid: args.uid,
+      displayName: args.displayName,
+      photoURL: args.photoURL ?? null,
+      roleId: "OWNER",
+      permissionKeys: permissionsForRole("OWNER"),
+      status: "active",
+      joinedAt: now,
+      createdAt: now,
+      createdBy: args.uid,
+    }),
+  );
 
   const userRef = doc(db, "users", args.uid);
   batch.update(userRef, {
@@ -101,15 +104,18 @@ export async function createWorkspace(args: CreateWorkspaceArgs): Promise<string
   });
 
   const auditRef = doc(db, "workspaces", wsId, "auditLogs", newId("audit"));
-  batch.set(auditRef, {
-    workspaceId: wsId,
-    actorId: args.uid,
-    action: "workspace.created",
-    targetType: "workspace",
-    targetId: wsId,
-    summary: `Workspace "${args.name}" created`,
-    createdAt: now,
-  });
+  batch.set(
+    auditRef,
+    stripUndefined({
+      workspaceId: wsId,
+      actorId: args.uid,
+      action: "workspace.created",
+      targetType: "workspace",
+      targetId: wsId,
+      summary: `Workspace "${args.name}" created`,
+      createdAt: now,
+    }),
+  );
 
   // Seed default display categories in the SAME atomic batch (rules validate
   // permissions against the post-batch membership, so this passes at creation).
@@ -155,15 +161,18 @@ export async function writeAuditEvent(
   summary: string,
 ): Promise<void> {
   const { db } = getFirebase();
-  await setDoc(doc(db, "workspaces", wsId, "auditLogs", newId("audit")), {
-    workspaceId: wsId,
-    actorId,
-    action,
-    targetType,
-    targetId,
-    summary,
-    createdAt: serverTimestamp(),
-  });
+  await setDoc(
+    doc(db, "workspaces", wsId, "auditLogs", newId("audit")),
+    stripUndefined({
+      workspaceId: wsId,
+      actorId,
+      action,
+      targetType,
+      targetId,
+      summary,
+      createdAt: serverTimestamp(),
+    }),
+  );
 }
 
 /** Adds an audit event to an existing batch (same atomic commit). */
@@ -177,15 +186,18 @@ export function addAuditToBatch(
   summary: string,
 ): void {
   const { db } = getFirebase();
-  batch.set(doc(db, "workspaces", wsId, "auditLogs", newId("audit")), {
-    workspaceId: wsId,
-    actorId,
-    action,
-    targetType,
-    targetId,
-    summary,
-    createdAt: serverTimestamp(),
-  });
+  batch.set(
+    doc(db, "workspaces", wsId, "auditLogs", newId("audit")),
+    stripUndefined({
+      workspaceId: wsId,
+      actorId,
+      action,
+      targetType,
+      targetId,
+      summary,
+      createdAt: serverTimestamp(),
+    }),
+  );
 }
 
 export function workspaceColRef(wsId: string, sub: string) {

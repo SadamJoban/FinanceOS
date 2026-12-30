@@ -6,7 +6,7 @@
  * strings for the domain layer. Business dates (YYYY-MM-DD) stay strings.
  */
 
-import { Timestamp, serverTimestamp } from "firebase/firestore";
+import { Timestamp, serverTimestamp, FieldValue } from "firebase/firestore";
 import type {
   FinancialAccount,
   LedgerTransaction,
@@ -17,6 +17,31 @@ import type {
 } from "@/types";
 
 export { Timestamp, serverTimestamp };
+
+/**
+ * Deep-copies `data` omitting `undefined` values so Firestore writes never
+ * receive them (Firestore throws on undefined unless the per-instance flag
+ * is set; both layers of protection are in place). Timestamps/FieldValues
+ * and arrays are preserved as-is.
+ */
+export function stripUndefined(data: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(data)) {
+    if (value === undefined) continue;
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      !(value instanceof Timestamp) &&
+      !(value instanceof FieldValue)
+    ) {
+      out[key] = stripUndefined(value as Record<string, unknown>);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
 
 export function tsToIso(value: unknown): string | undefined {
   if (value instanceof Timestamp) return value.toDate().toISOString();
