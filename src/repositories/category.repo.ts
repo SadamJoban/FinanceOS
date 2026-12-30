@@ -119,44 +119,8 @@ export function observeCategories(
   );
 }
 
-/** Default expense/income categories seeded for a brand-new workspace. */
-export const DEFAULT_CATEGORIES: ReadonlyArray<{ name: string; kind: CategoryRecord["kind"] }> = [
-  { name: "Salary", kind: "income" },
-  { name: "Business Income", kind: "income" },
-  { name: "Other Income", kind: "income" },
-  { name: "Food & Groceries", kind: "expense" },
-  { name: "Rent & Housing", kind: "expense" },
-  { name: "Transport & Fuel", kind: "expense" },
-  { name: "Utilities & Bills", kind: "expense" },
-  { name: "Shopping", kind: "expense" },
-  { name: "Health & Medical", kind: "expense" },
-  { name: "Education", kind: "expense" },
-  { name: "Travel", kind: "expense" },
-  { name: "Entertainment", kind: "expense" },
-  { name: "EMI & Loan Interest", kind: "expense" },
-  { name: "Fees & Charges", kind: "expense" },
-  { name: "Taxes", kind: "expense" },
-  { name: "Other Expense", kind: "expense" },
-];
-
-/** Seeds default categories in one batch (used at workspace creation). */
-export async function seedDefaultCategories(wsId: string, actorUid: string): Promise<void> {
-  const { db } = getFirebase();
-  const batch = writeBatch(db);
-  for (const category of DEFAULT_CATEGORIES) {
-    const id = newId("cat");
-    batch.set(workspaceDocRef(wsId, "categories", id), {
-      workspaceId: wsId,
-      name: category.name,
-      kind: category.kind,
-      archived: false,
-      subcategories: [],
-      createdBy: actorUid,
-      createdAt: serverTimestamp(),
-    });
-  }
-  await batch.commit();
-}
+/** Default categories now live in @/lib/defaultCategories and are seeded with workspace creation. */
+export { DEFAULT_CATEGORY_SEED as DEFAULT_CATEGORIES } from "@/lib/defaultCategories";
 
 export async function listActiveCategories(wsId: string): Promise<CategoryRecord[]> {
   const { db } = getFirebase();

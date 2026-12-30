@@ -46,7 +46,7 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Membership doc for the caller in workspace wsId (rules cache this get()).
+    // Membership doc for the caller in workspace wsId (pre-batch state).
     function memberDoc(wsId) {
       return get(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
     }
@@ -55,13 +55,24 @@ service cloud.firestore {
       return isSignedIn() && exists(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
     }
 
-    function isActiveMember(wsId) {
-      return isSignedIn() && memberDoc(wsId).data.status == 'active';
+    // Membership doc as it will exist AFTER the current batch commits.
+    // getAfter() is required so that the workspace-creation batch (which
+    // atomically writes the workspace, the OWNER membership, default
+    // categories and the first audit event) passes: before the batch the
+    // membership does not exist yet, after it does.
+    function memberDocAfter(wsId) {
+      return getAfter(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
     }
 
-    // Permission check against the member's permission snapshot.
+    function isActiveMember(wsId) {
+      return isSignedIn() && memberDocAfter(wsId).data.status == 'active';
+    }
+
+    // Permission check against the member's permission snapshot,
+    // evaluated on the post-batch membership state.
     function hasPermission(wsId, permission) {
-      return isActiveMember(wsId) && permission in memberDoc(wsId).data.permissionKeys;
+      return isActiveMember(wsId)
+        && permission in memberDocAfter(wsId).data.permissionKeys;
     }
 
     function isOwner(wsId) {
