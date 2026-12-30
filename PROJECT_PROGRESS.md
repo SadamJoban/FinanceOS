@@ -58,6 +58,17 @@ _Last updated: 2026-12-29 (Release 1 MVP milestone)_
   — enable Google provider, verify Firestore, **publish rules** (mandatory),
   publish indexes, authorized domains, Pages source, repo variables.
 
+## Owner-directed update (Dec 30, 2026)
+
+- Fixed: rules line-validation bug that denied every transaction create
+  ("Not permitted" everywhere); fixed budget upsert overwriting createdAt.
+- New: edit any entry (type fixed, values editable, audited), delete
+  entries/accounts/categories/budgets (audited), full workspace deletion
+  (owner, typed confirmation, cascade).
+- Reports/transactions/dashboard/budgets now update live with zero manual
+  index setup (all queries use automatic single-field indexes).
+- ADR-009 records the owner-authorized editable-ledger model.
+
 ## Known limitations (Spark plan / client-only architecture)
 
 1. No server trust: rules-boundary limits documented in `docs/DECISIONS.md` ADR-001.

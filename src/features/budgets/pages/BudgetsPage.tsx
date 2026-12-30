@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Plus, Target } from "lucide-react";
+import { Plus, Target, Trash2 } from "lucide-react";
 import { useWorkspace } from "@/app/providers/WorkspaceProvider";
 import { useAuth } from "@/app/providers/AuthProvider";
 import { useBudgets, useCategories, useTransactions } from "@/hooks/useLiveData";
@@ -12,14 +12,19 @@ import { Card } from "@/components/common/Card";
 import { EmptyState, ErrorState, SkeletonLines } from "@/components/common/States";
 import { Input, Select } from "@/components/common/Input";
 import { Modal } from "@/components/common/Modal";
-import { setBudget } from "@/repositories/budget.repo";
+import { deleteBudget, setBudget } from "@/repositories/budget.repo";
 import { describeError } from "@/services/errors";
 import { useToast } from "@/components/common/Toast";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { parseAmountToMinor } from "@/domain/money";
 
 export function BudgetsPage() {
   const { activeWorkspace } = useWorkspace();
   const { can } = useWorkspace();
+  const { user } = useAuth();
+  const toast = useToast();
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const budgets = useBudgets(activeWorkspace?.id ?? null);
   const categories = useCategories(activeWorkspace?.id ?? null);
   const transactions = useTransactions(activeWorkspace?.id ?? null, 500);
@@ -44,6 +49,20 @@ export function BudgetsPage() {
     (s, b) => s + (b.categoryId ? (monthSpend.get(b.categoryId)?.expenseMinor ?? 0) : monthSpend.size > 0 ? [...monthSpend.values()].reduce((x, v) => x + v.expenseMinor, 0) : 0),
     0,
   );
+
+  async function confirmDelete() {
+    if (!deleteTarget || !user || !activeWorkspace) return;
+    setDeleting(true);
+    try {
+      await deleteBudget({ workspaceId: activeWorkspace.id, budgetId: deleteTarget.id, actorUid: user.uid, name: deleteTarget.name });
+      toast.success("Budget deleted");
+      setDeleteTarget(null);
+    } catch (e) {
+      toast.error(describeError(e).message);
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   if (budgets.error) {
     return <ErrorState message="Could not load budgets." onRetry={() => void budgets.refetch()} />;
@@ -116,9 +135,16 @@ export function BudgetsPage() {
                         {budget.categoryId && <Badge tone="neutral">{categoryName}</Badge>}
                         {over && <Badge tone="danger">Over by {formatMoney(spent - budget.amountMinor, currency)}</Badge>}
                       </div>
-                      <span className="num text-sm text-text-secondary">
-                        {formatMoney(spent, currency)} / {formatMoney(budget.amountMinor, currency)}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="num text-sm text-text-secondary">
+                          {formatMoney(spent, currency)} / {formatMoney(budget.amountMinor, currency)}
+                        </span>
+                        {canManage && (
+                          <Button size="sm" variant="ghost" title="Delete budget" onClick={() => setDeleteTarget({ id: budget.id, name: budget.name })}>
+                            <Trash2 size={14} className="text-danger" />
+                          </Button>
+                        )}
+                      </div>
                     </div>
                     <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-active">
                       <div
@@ -133,6 +159,16 @@ export function BudgetsPage() {
           </Card>
         </>
       )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void confirmDelete()}
+        loading={deleting}
+        title="Delete this budget?"
+        message={deleteTarget ? `"${deleteTarget.name}" will be permanently removed.` : ""}
+        confirmLabel="Delete budget"
+      />
 
       {activeWorkspace && setOpen && (
         <SetBudgetModal

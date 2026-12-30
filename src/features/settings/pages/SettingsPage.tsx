@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Download, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Download, ShieldCheck, Trash2 } from "lucide-react";
 import { useAuth } from "@/app/providers/AuthProvider";
 import { useWorkspace, fetchMembers, type MemberRecord } from "@/app/providers/WorkspaceProvider";
 import { useAccounts, useCategories, useTransactions } from "@/hooks/useLiveData";
@@ -10,10 +10,12 @@ import { Input } from "@/components/common/Input";
 import { EmptyState, SkeletonLines } from "@/components/common/States";
 import { useToast } from "@/components/common/Toast";
 import { renameWorkspace } from "@/repositories/workspace.repo";
-import { updateCategory, createCategory } from "@/repositories/category.repo";
+import { updateCategory, createCategory, deleteCategory } from "@/repositories/category.repo";
 import { ROLE_LABELS, type RoleId } from "@/types/security";
 import { describeError } from "@/services/errors";
 import { downloadTextFile } from "@/domain/reporting";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { deleteWorkspaceCascade } from "@/repositories/workspace.repo";
 import { getFirebase } from "@/lib/firebase";
 import { collection, getDocs, orderBy as fbOrderBy, query as fbQuery, limit as fbLimit } from "firebase/firestore";
 import { tsToIso } from "@/services/mapper";
@@ -39,6 +41,11 @@ export function SettingsPage() {
   const [savingName, setSavingName] = useState(false);
   const [newCategory, setNewCategory] = useState("");
   const [categoryKind, setCategoryKind] = useState<"expense" | "income">("expense");
+  const [categoryDeleteTarget, setCategoryDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deletingCategory, setDeletingCategory] = useState(false);
+  const [wsDeleteConfirm, setWsDeleteConfirm] = useState("");
+  const [wsDeleteOpen, setWsDeleteOpen] = useState(false);
+  const [deletingWorkspace, setDeletingWorkspace] = useState(false);
 
   useEffect(() => {
     setName(activeWorkspace?.name ?? "");
@@ -122,6 +129,38 @@ export function SettingsPage() {
       toast.success(archived ? "Category archived — history kept intact" : "Category restored");
     } catch (e) {
       toast.error(describeError(e).message);
+    }
+  }
+
+  async function confirmDeleteCategory() {
+    if (!categoryDeleteTarget || !user || !activeWorkspace) return;
+    setDeletingCategory(true);
+    try {
+      await deleteCategory({
+        workspaceId: activeWorkspace.id,
+        categoryId: categoryDeleteTarget.id,
+        actorUid: user.uid,
+        name: categoryDeleteTarget.name,
+      });
+      toast.success("Category deleted");
+      setCategoryDeleteTarget(null);
+    } catch (e) {
+      toast.error(describeError(e).message);
+    } finally {
+      setDeletingCategory(false);
+    }
+  }
+
+  async function confirmDeleteWorkspace() {
+    if (!activeWorkspace || !user) return;
+    if (wsDeleteConfirm !== activeWorkspace.name) return;
+    setDeletingWorkspace(true);
+    try {
+      await deleteWorkspaceCascade(activeWorkspace.id, user.uid);
+      window.location.reload();
+    } catch (e) {
+      toast.error(describeError(e).message);
+      setDeletingWorkspace(false);
     }
   }
 
@@ -250,9 +289,14 @@ export function SettingsPage() {
                   {c.archived && <Badge tone="neutral">archived</Badge>}
                 </div>
                 {can("categories.manage") && (
-                  <Button size="sm" variant="ghost" onClick={() => void toggleArchive(c.id, !c.archived)}>
-                    {c.archived ? "Restore" : "Archive"}
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button size="sm" variant="ghost" onClick={() => void toggleArchive(c.id, !c.archived)}>
+                      {c.archived ? "Restore" : "Archive"}
+                    </Button>
+                    <Button size="sm" variant="ghost" title="Delete category" onClick={() => setCategoryDeleteTarget({ id: c.id, name: c.name })}>
+                      <Trash2 size={14} className="text-danger" />
+                    </Button>
+                  </div>
                 )}
               </li>
             ))}
@@ -288,6 +332,61 @@ export function SettingsPage() {
               ))}
             </ul>
           )}
+        </Card>
+      )}
+
+      <ConfirmDialog
+        open={!!categoryDeleteTarget}
+        onClose={() => setCategoryDeleteTarget(null)}
+        onConfirm={() => void confirmDeleteCategory()}
+        loading={deletingCategory}
+        title="Delete this category?"
+        message={
+          categoryDeleteTarget
+            ? `"${categoryDeleteTarget.name}" will be permanently removed. Historical transactions keep the category id, so the ledger stays intact.`
+            : ""
+        }
+        confirmLabel="Delete category"
+      />
+
+      {/* Danger zone */}
+      {can("workspace.delete") && activeWorkspace && (
+        <Card className="border-danger/30">
+          <CardHeader
+            title={<span className="flex items-center gap-2 text-danger"><AlertTriangle size={16} /> Danger zone</span>}
+            subtitle="Deleting the workspace permanently removes ALL its data — accounts, transactions, budgets, members, audit history."
+          />
+          {!wsDeleteOpen ? (
+            <Button variant="danger" onClick={() => { setWsDeleteOpen(true); setWsDeleteConfirm(""); }}>
+              Delete this workspace
+            </Button>
+          ) : (
+            <div className="space-y-3">
+              <Input
+                label={`Type "${activeWorkspace.name}" to confirm`}
+                value={wsDeleteConfirm}
+                onChange={(e) => setWsDeleteConfirm(e.target.value)}
+                placeholder={activeWorkspace.name}
+                error={wsDeleteConfirm && wsDeleteConfirm !== activeWorkspace.name ? "Name does not match" : undefined}
+              />
+              <div className="flex justify-end gap-2">
+                <Button variant="ghost" onClick={() => setWsDeleteOpen(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="danger"
+                  loading={deletingWorkspace}
+                  disabled={wsDeleteConfirm !== activeWorkspace.name}
+                  onClick={() => void confirmDeleteWorkspace()}
+                >
+                  Delete permanently
+                </Button>
+              </div>
+            </div>
+          )}
+          <p className="mt-3 text-[11px] text-text-muted">
+            For very large workspaces the cascade may take a while. This action cannot be undone.
+          </p>
         </Card>
       )}
 

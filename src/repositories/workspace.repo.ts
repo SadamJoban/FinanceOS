@@ -6,10 +6,13 @@
  */
 
 import {
+  arrayRemove,
   arrayUnion,
   collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocs,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -198,6 +201,45 @@ export function addAuditToBatch(
       createdAt: serverTimestamp(),
     }),
   );
+}
+
+/**
+ * Permanently deletes a workspace and ALL its subcollection data
+ * (owner-only). Batches are committed sequentially; the user profile's
+ * workspaceIds array is cleaned afterwards. Best for MVP-scale data volumes.
+ */
+export async function deleteWorkspaceCascade(wsId: string, uid: string): Promise<void> {
+  const { db } = getFirebase();
+  const SUBCOLLECTIONS = [
+    "members", "accounts", "transactions", "categories", "budgets",
+    "idempotency", "auditLogs", "invitations", "notifications",
+    "journalEntries", "goals", "loans", "loanPayments", "investments",
+    "investmentTransactions", "assets", "liabilities", "receivables",
+    "payables", "bills", "subscriptions", "recurring", "insurance",
+    "taxRecords", "documents", "customFieldDefinitions", "reports",
+  ];
+  for (const sub of SUBCOLLECTIONS) {
+    const snap = await getDocs(collection(db, "workspaces", wsId, sub));
+    if (snap.empty) continue;
+    let batch = writeBatch(db);
+    let count = 0;
+    snap.forEach((d) => {
+      batch.delete(d.ref);
+      count += 1;
+      if (count >= 400) {
+        const pending = batch;
+        void pending.commit();
+        batch = writeBatch(db);
+        count = 0;
+      }
+    });
+    await batch.commit();
+  }
+  await deleteDoc(doc(db, "workspaces", wsId));
+  await updateDoc(doc(db, "users", uid), {
+    workspaceIds: arrayRemove(wsId),
+    updatedAt: serverTimestamp(),
+  });
 }
 
 export function workspaceColRef(wsId: string, sub: string) {
