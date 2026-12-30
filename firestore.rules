@@ -15,20 +15,24 @@ rules_version = '2';
 //
 // Principles enforced below:
 //   1. Deny by default (final catch-all).
-//   2. Every workspace-scoped read/write requires an active membership doc.
+//   2. Every workspace-scoped read/write requires an active membership doc
+//      evaluated on the POST-BATCH state (getAfter) so atomic bootstrap
+//      batches (workspace + owner membership + seed + audit) pass.
 //   3. Privileged actions require the permission snapshot on the member doc.
-//   4. Posted transactions are immutable: no update, no delete — corrections
-//      are new `reversal` transactions that reference the original.
-//   5. Users cannot grant themselves roles/permissions; only holders of
-//      `roles.manage` can change memberships, and OWNER-ness can only be
-//      touched by an OWNER.
-//   6. Audit logs are append-only: creator must be the actor, update/delete
-//      denied for everyone.
-//   7. Cross-tenant references are validated (workspaceId fields must match
-//      the parent workspace path).
+//   4. Ledger integrity: transactions are created posted; EDIT and DELETE are
+//      owner-authorized capabilities (transactions.post) with immutable
+//      identity fields (workspaceId/type/status/createdBy/createdAt/
+//      idempotencyKey/reversalOf) — reversal entries stay immutable. Every
+//      edit/delete performed by the app also writes an append-only audit
+//      event in the same atomic batch.
+//   5. Users cannot grant themselves roles/permissions; OWNER-ness can only
+//      be touched by an OWNER.
+//   6. Audit logs are append-only; the OWNER (workspace.delete) may delete
+//      audit/idempotency docs — required for full workspace cascade deletion
+//      and consistent with the owner's ability to delete the workspace whole.
+//   7. Cross-tenant references are validated (workspaceId must match path).
 //   8. Field types and bounds are validated to keep documents well-formed.
-//   9. Server timestamps: createdAt/joinedAt/acceptedAt must equal request.time
-//      (client writes with serverTimestamp()), preventing backdating.
+//   9. Server timestamps: createdAt/joinedAt/acceptedAt must equal request.time.
 // =============================================================================
 
 service cloud.firestore {
@@ -56,10 +60,9 @@ service cloud.firestore {
     }
 
     // Membership doc as it will exist AFTER the current batch commits.
-    // getAfter() is required so that the workspace-creation batch (which
-    // atomically writes the workspace, the OWNER membership, default
-    // categories and the first audit event) passes: before the batch the
-    // membership does not exist yet, after it does.
+    // getAfter() is required so the workspace-creation batch (which atomically
+    // writes the workspace, the OWNER membership, seeds and the first audit
+    // event) passes: before the batch the membership does not exist yet.
     function memberDocAfter(wsId) {
       return getAfter(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
     }
@@ -100,6 +103,48 @@ service cloud.firestore {
     }
     function isOptionalServerNow(data, field) {
       return !(field in data) || data[field] == null || isServerNow(data[field]);
+    }
+
+    // Ledger movement lines: each line must be exactly the 4 allowed keys.
+    function validTxLines(lines) {
+      return lines is list
+        && lines.size() > 0
+        && lines.size() <= 50
+        && lines.every(line,
+             line is map
+             && line.keys().hasOnly(['accountId', 'effect', 'amountMinor', 'role'])
+             && line.keys().hasAll(['accountId', 'effect', 'amountMinor', 'role'])
+             && isShortString(line.accountId, 150)
+             && line.effect in [1, -1]
+             && isNonNegativeMoney(line.amountMinor)
+             && line.role in ['opening', 'income', 'expense', 'refund', 'transfer', 'fee', 'interest_income', 'interest_expense', 'realized_gain', 'realized_loss', 'loan_principal_in', 'loan_principal_out', 'receivable_out', 'receivable_in', 'liability', 'liability_payment', 'receivable', 'investment', 'asset']
+           );
+    }
+
+    function validClassification(c) {
+      return c is map
+        && c.keys().hasOnly([
+             'incomeMinor', 'expenseMinor', 'taxMinor', 'refundMinor', 'feeMinor',
+             'interestExpenseMinor', 'interestIncomeMinor', 'realizedGainMinor',
+             'realizedLossMinor', 'transferVolumeMinor', 'loanPrincipalInMinor',
+             'loanPrincipalOutMinor'
+           ])
+        && c.values().all(value, isMoney(value));
+    }
+
+    function validOptionalNote(data) {
+      return !('note' in data) || data.note == null
+        || (data.note is string && data.note.size() <= 1000);
+    }
+    function validOptionalCategory(data) {
+      return !('categoryId' in data) || data.categoryId == null
+        || isShortString(data.categoryId, 150);
+    }
+    function validOptionalAccountIds(data) {
+      return !('accountIds' in data)
+        || (data.accountIds is list
+            && data.accountIds.size() <= 60
+            && data.accountIds.every(id, isShortString(id, 150)));
     }
 
     // ---------------------------------------------------------------------
@@ -262,7 +307,7 @@ service cloud.firestore {
       }
 
       // -------------------------------------------------------------------
-      // accounts/{accountId} — financial accounts (archive-only, no delete)
+      // accounts/{accountId} — financial accounts (delete: accounts.manage)
       // -------------------------------------------------------------------
       match /accounts/{accountId} {
         allow get, list: if hasPermission(wsId, 'accounts.read');
@@ -275,7 +320,7 @@ service cloud.firestore {
           && request.resource.data.archived == false
           && request.resource.data.createdBy == request.auth.uid
           && isServerNow(request.resource.data.createdAt);
-        // Archiving/rename allowed; identity fields immutable; delete forbidden.
+        // Rename/archive allowed; identity fields immutable.
         allow update: if hasPermission(wsId, 'accounts.manage')
           && request.resource.data.workspaceId == resource.data.workspaceId
           && request.resource.data.kind == resource.data.kind
@@ -283,49 +328,30 @@ service cloud.firestore {
           && request.resource.data.createdBy == resource.data.createdBy
           && request.resource.data.createdAt == resource.data.createdAt
           && request.resource.data.id == resource.data.id;
-        allow delete: if false;
+        // Owner-authorized deletion; historical ledger keeps the account id.
+        allow delete: if hasPermission(wsId, 'accounts.manage');
       }
 
       // -------------------------------------------------------------------
-      // transactions/{txId} — the immutable financial ledger
+      // transactions/{txId} — the financial ledger
       // -------------------------------------------------------------------
       match /transactions/{txId} {
         allow get, list: if hasPermission(wsId, 'transactions.read');
 
-        // A transaction is created already posted and can never be edited or
-        // removed afterwards. Corrections = new reversal entries.
+        // A transaction is created already posted.
         allow create: if hasPermission(wsId, 'transactions.create')
           && request.resource.data.workspaceId == wsId
           && request.resource.data.status == 'posted'
           && request.resource.data.type in ['opening_balance', 'income', 'expense', 'transfer', 'refund', 'loan_received', 'loan_given', 'loan_repayment_made', 'loan_repayment_received', 'credit_card_purchase', 'credit_card_payment', 'investment_buy', 'investment_sell', 'asset_acquisition', 'asset_disposal', 'reversal']
           && isIsoDate(request.resource.data.date)
           && isShortString(request.resource.data.currency, 8)
-          && request.resource.data.lines is list
-          && request.resource.data.lines.size() > 0
-          && request.resource.data.lines.size() <= 50
-          && request.resource.data.lines.hasOnly(['accountId', 'effect', 'amountMinor', 'role'])
-          && request.resource.data.lines.every(line,
-               isShortString(line.accountId, 150)
-               && line.effect in [1, -1]
-               && isNonNegativeMoney(line.amountMinor)
-               && line.role in ['opening', 'income', 'expense', 'refund', 'transfer', 'fee', 'interest_income', 'interest_expense', 'realized_gain', 'realized_loss', 'loan_principal_in', 'loan_principal_out', 'receivable_out', 'receivable_in', 'liability', 'liability_payment', 'receivable', 'investment', 'asset']
-             )
-          && request.resource.data.classification is map
-          && request.resource.data.classification.keys().hasOnly([
-               'incomeMinor', 'expenseMinor', 'taxMinor', 'refundMinor', 'feeMinor',
-               'interestExpenseMinor', 'interestIncomeMinor', 'realizedGainMinor',
-               'realizedLossMinor', 'transferVolumeMinor', 'loanPrincipalInMinor',
-               'loanPrincipalOutMinor'
-             ])
-          && request.resource.data.classification.values().all(value, isMoney(value))
+          && validTxLines(request.resource.data.lines)
+          && validClassification(request.resource.data.classification)
           && request.resource.data.createdBy == request.auth.uid
           && isServerNow(request.resource.data.createdAt)
-          && (!('note' in request.resource.data) || (request.resource.data.note is string && request.resource.data.note.size() <= 1000))
-          && (!('categoryId' in request.resource.data) || isShortString(request.resource.data.categoryId, 150))
-          && (!('accountIds' in request.resource.data) ||
-               (request.resource.data.accountIds is list
-                && request.resource.data.accountIds.size() <= 60
-                && request.resource.data.accountIds.every(id, isShortString(id, 150))))
+          && validOptionalNote(request.resource.data)
+          && validOptionalCategory(request.resource.data)
+          && validOptionalAccountIds(request.resource.data)
           // Reversal transactions must reference an existing posted original
           // (verified by rules), and reversals cannot be reversed.
           && (
@@ -338,17 +364,38 @@ service cloud.firestore {
             )
           );
 
-        // Posted ledger entries are immutable.
-        allow update: if false;
-        // Posted ledger entries cannot be deleted — use reversals.
-        allow delete: if false;
+        // Edit: allowed for transactions.post holders with identity fields
+        // immutable (type, status, provenance). Reversal entries stay immutable.
+        allow update: if hasPermission(wsId, 'transactions.post')
+          && resource.data.status == 'posted'
+          && resource.data.type != 'reversal'
+          && request.resource.data.workspaceId == resource.data.workspaceId
+          && request.resource.data.type == resource.data.type
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.idempotencyKey == resource.data.idempotencyKey
+          && request.resource.data.reversalOf == resource.data.reversalOf
+          && request.resource.data.originalTransactionId == resource.data.originalTransactionId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+               ['date', 'note', 'categoryId', 'lines', 'classification', 'accountIds', 'updatedAt'])
+          && isIsoDate(request.resource.data.date)
+          && validTxLines(request.resource.data.lines)
+          && validClassification(request.resource.data.classification)
+          && validOptionalNote(request.resource.data)
+          && validOptionalCategory(request.resource.data)
+          && validOptionalAccountIds(request.resource.data)
+          && isOptionalServerNow(request.resource.data, 'updatedAt');
+
+        // Delete: owner-authorized capability (the app writes the audit event
+        // in the same atomic batch before the document disappears).
+        allow delete: if hasPermission(wsId, 'transactions.post');
       }
 
       // -------------------------------------------------------------------
       // idempotency/{key} — duplicate-submission protection
       // Written atomically in the SAME batch as the transaction it guards.
-      // A replayed batch fails because the key document already exists
-      // (create-on-existing fails; update/delete are forbidden).
+      // Delete reserved to the OWNER (full workspace cascade).
       // -------------------------------------------------------------------
       match /idempotency/{key} {
         allow get: if isMember(wsId);
@@ -358,12 +405,14 @@ service cloud.firestore {
           && request.resource.data.createdBy == request.auth.uid
           && isServerNow(request.resource.data.createdAt)
           && (!('transactionId' in request.resource.data) || isShortString(request.resource.data.transactionId, 150));
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isOwner(wsId);
       }
 
       // -------------------------------------------------------------------
       // categories/{categoryId} and ledgers/{ledgerId}
-      // Display labels are customizable; archive (never delete) keeps history.
+      // Display labels are customizable; archive keeps history, delete is
+      // owner-authorized (historical transactions keep the category id).
       // -------------------------------------------------------------------
       match /categories/{categoryId} {
         allow get, list: if hasPermission(wsId, 'categories.read');
@@ -381,7 +430,7 @@ service cloud.firestore {
           && request.resource.data.createdAt == resource.data.createdAt
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                ['name', 'archived', 'updatedAt', 'subcategories']);
-        allow delete: if false;
+        allow delete: if hasPermission(wsId, 'categories.manage');
       }
 
       match /ledgers/{ledgerId} {
@@ -397,7 +446,7 @@ service cloud.firestore {
           && request.resource.data.createdAt == resource.data.createdAt
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                ['name', 'archived', 'updatedAt']);
-        allow delete: if false;
+        allow delete: if hasPermission(wsId, 'categories.manage');
       }
 
       // -------------------------------------------------------------------
@@ -418,11 +467,12 @@ service cloud.firestore {
           && request.resource.data.createdAt == resource.data.createdAt
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                ['name', 'amountMinor', 'categoryId', 'archived', 'updatedAt', 'note']);
-        allow delete: if false;
+        allow delete: if hasPermission(wsId, 'budgets.manage');
       }
 
       // -------------------------------------------------------------------
-      // auditLogs/{eventId} — append-only, actor-bound
+      // auditLogs/{eventId} — append-only, actor-bound; delete reserved to
+      // the OWNER for full workspace cascade deletion.
       // -------------------------------------------------------------------
       match /auditLogs/{eventId} {
         allow get, list: if hasPermission(wsId, 'audit.read');
@@ -435,7 +485,8 @@ service cloud.firestore {
           && (!('targetId' in request.resource.data) || isShortString(request.resource.data.targetId, 150))
           && (!('summary' in request.resource.data) || request.resource.data.summary is string)
           && (!('summary' in request.resource.data) || request.resource.data.summary.size() <= 500);
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isOwner(wsId);
       }
 
       // -------------------------------------------------------------------
@@ -471,14 +522,13 @@ service cloud.firestore {
                && isNonNegativeMoney(line.amountMinor))
           && request.resource.data.createdBy == request.auth.uid
           && isServerNow(request.resource.data.createdAt);
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if hasPermission(wsId, 'transactions.create');
       }
 
       // -------------------------------------------------------------------
       // Tenant collection groups for current and future financial modules.
-      // Member read; privileged create/update; delete of financial records
-      // stays forbidden everywhere. Keeping these matchers explicit preserves
-      // the deny-by-default boundary as modules land.
+      // Member read; privileged create/update; delete under the same privilege.
       // -------------------------------------------------------------------
       match /{tenantCollection}/{docId} {
         allow get, list: if hasPermission(wsId, 'transactions.read')
@@ -495,7 +545,8 @@ service cloud.firestore {
           && request.resource.data.workspaceId == resource.data.workspaceId
           && request.resource.data.createdAt == resource.data.createdAt;
 
-        allow delete: if false;
+        allow delete: if hasPermission(wsId, 'transactions.create')
+          && tenantCollection in ['goals', 'loans', 'loanPayments', 'investments', 'investmentTransactions', 'assets', 'liabilities', 'receivables', 'payables', 'bills', 'subscriptions', 'recurring', 'insurance', 'taxRecords', 'documents', 'customFieldDefinitions', 'reports'];
       }
     }
 

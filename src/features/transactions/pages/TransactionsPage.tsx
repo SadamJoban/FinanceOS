@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowDownLeft, ArrowUpRight, Repeat, Undo2 } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Pencil, Repeat, Trash2, Undo2 } from "lucide-react";
 import { useWorkspace } from "@/app/providers/WorkspaceProvider";
 import { useAuth } from "@/app/providers/AuthProvider";
 import { useAccounts, useCategories, useTransactions } from "@/hooks/useLiveData";
@@ -10,11 +10,13 @@ import { EmptyState, ErrorState, SkeletonLines } from "@/components/common/State
 import { Select, Input } from "@/components/common/Input";
 import { Modal } from "@/components/common/Modal";
 import { Amount, TYPE_COLORS } from "@/components/common/Amount";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { useToast } from "@/components/common/Toast";
-import { reverseTransaction } from "@/repositories/transaction.repo";
+import { deleteTransaction, reverseTransaction } from "@/repositories/transaction.repo";
 import { describeError } from "@/services/errors";
 import { TYPE_LABELS } from "@/lib/labels";
 import { TransactionDialog, type DialogKind } from "../components/TransactionDialog";
+import { EditTransactionDialog } from "../components/EditTransactionDialog";
 import type { LedgerTransaction, TransactionType } from "@/types";
 
 const TYPE_TONES: Partial<Record<TransactionType, BadgeTone>> = {
@@ -41,6 +43,9 @@ export function TransactionsPage() {
   const [search, setSearch] = useState("");
   const [reversalTarget, setReversalTarget] = useState<LedgerTransaction | null>(null);
   const [reversing, setReversing] = useState(false);
+  const [editTarget, setEditTarget] = useState<LedgerTransaction | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<LedgerTransaction | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const accountName = useMemo(() => {
     const map = new Map((accounts.data ?? []).map((a) => [a.id, a.name]));
@@ -88,10 +93,32 @@ export function TransactionsPage() {
     }
   }
 
+  async function confirmDelete() {
+    if (!deleteTarget || !user || !activeWorkspace) return;
+    setDeleting(true);
+    try {
+      const total = deleteTarget.lines.reduce((s, l) => s + (l.effect === 1 ? l.amountMinor : -l.amountMinor), 0);
+      await deleteTransaction({
+        workspaceId: activeWorkspace.id,
+        transactionId: deleteTarget.id,
+        actor: { uid: user.uid, displayName: user.displayName ?? "Member" },
+        summary: `Deleted ${TYPE_LABELS[deleteTarget.type] ?? deleteTarget.type} dated ${deleteTarget.date}`,
+      });
+      toast.success("Transaction deleted");
+      setDeleteTarget(null);
+      void total;
+    } catch (error) {
+      const info = describeError(error);
+      toast.error(`${info.title}: ${info.message}`);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   if (accounts.error || transactions.error) {
     return (
       <ErrorState
-        message="Could not load transactions. If this persists, an owner may need to publish Firestore indexes (see MANUAL_SETUP_REQUIRED.md)."
+        message="Could not load transactions."
         onRetry={() => void transactions.refetch()}
       />
     );
@@ -185,14 +212,17 @@ export function TransactionsPage() {
                       className={TYPE_COLORS[tx.type]}
                     />
                     {tx.type !== "reversal" && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        title="Reverse this transaction"
-                        onClick={() => setReversalTarget(tx)}
-                      >
-                        <Undo2 size={14} />
-                      </Button>
+                      <>
+                        <Button size="sm" variant="ghost" title="Edit this transaction" onClick={() => setEditTarget(tx)}>
+                          <Pencil size={14} />
+                        </Button>
+                        <Button size="sm" variant="ghost" title="Delete this transaction" onClick={() => setDeleteTarget(tx)}>
+                          <Trash2 size={14} className="text-danger" />
+                        </Button>
+                        <Button size="sm" variant="ghost" title="Reverse this transaction" onClick={() => setReversalTarget(tx)}>
+                          <Undo2 size={14} />
+                        </Button>
+                      </>
                     )}
                   </div>
                 </li>
@@ -211,6 +241,29 @@ export function TransactionsPage() {
           categories={categories.data ?? []}
         />
       )}
+
+      {editTarget && (
+        <EditTransactionDialog
+          tx={editTarget}
+          accounts={accounts.data ?? []}
+          categories={categories.data ?? []}
+          onClose={() => setEditTarget(null)}
+        />
+      )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void confirmDelete()}
+        loading={deleting}
+        title="Delete this transaction?"
+        message={
+          deleteTarget
+            ? `${TYPE_LABELS[deleteTarget.type] ?? deleteTarget.type} dated ${deleteTarget.date} will be permanently removed from the ledger. The deletion is recorded in the audit log.`
+            : ""
+        }
+        confirmLabel="Delete entry"
+      />
 
       <Modal
         open={!!reversalTarget}

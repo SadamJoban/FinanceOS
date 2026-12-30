@@ -17,7 +17,6 @@ import {
   onSnapshot,
   orderBy,
   query,
-  where,
   writeBatch,
   serverTimestamp,
   collection,
@@ -195,13 +194,79 @@ export async function reverseTransaction(args: {
   return reversalId;
 }
 
+/**
+ * Edits an existing posted transaction atomically (identity fields — type,
+ * status, provenance — stay immutable; rules enforce the same). The app
+ * writes the audit event in the same batch.
+ */
+export async function updateTransaction(args: {
+  workspaceId: string;
+  transactionId: string;
+  input: TransactionInput;
+  actor: Actor;
+  currency: string;
+}): Promise<void> {
+  const { db } = getFirebase();
+  // Re-validate and rebuild lines/classification from the edited input.
+  const built = buildTransaction(args.input);
+  const txRef = doc(db, "workspaces", args.workspaceId, "transactions", args.transactionId);
+  const batch = writeBatch(db);
+  batch.update(
+    txRef,
+    stripUndefined({
+      date: args.input.date,
+      note: args.input.note ?? null,
+      categoryId: args.input.categoryId ?? null,
+      lines: built.lines,
+      classification: built.classification,
+      accountIds: [...new Set(built.lines.map((l) => l.accountId))],
+      updatedAt: serverTimestamp(),
+    }),
+  );
+  const total = built.lines.reduce((sum, l) => sum + l.amountMinor, 0);
+  addAuditToBatch(
+    batch,
+    args.workspaceId,
+    args.actor.uid,
+    "transaction.updated",
+    "transaction",
+    args.transactionId,
+    `Edited to ${TYPE_LABELS[built.type] ?? built.type} of ${formatMoney(total)}`,
+  );
+  await batch.commit();
+}
+
+/** Permanently deletes a transaction (audit event written in the same batch). */
+export async function deleteTransaction(args: {
+  workspaceId: string;
+  transactionId: string;
+  actor: Actor;
+  summary: string;
+}): Promise<void> {
+  const { db } = getFirebase();
+  const txRef = doc(db, "workspaces", args.workspaceId, "transactions", args.transactionId);
+  const batch = writeBatch(db);
+  addAuditToBatch(
+    batch,
+    args.workspaceId,
+    args.actor.uid,
+    "transaction.deleted",
+    "transaction",
+    args.transactionId,
+    args.summary.slice(0, 500),
+  );
+  batch.delete(txRef);
+  await batch.commit();
+}
+
 /** Latest transactions for a workspace (bounded query). */
 export async function listRecentTransactions(wsId: string, max = 200): Promise<LedgerTransaction[]> {
   const { db } = getFirebase();
+  // Single-field ordering keeps every list query index-free (automatic
+  // single-field indexes) so no manual index publishing is ever required.
   const q = query(
     collection(db, "workspaces", wsId, "transactions"),
     orderBy("date", "desc"),
-    orderBy("createdAt", "desc"),
     limit(max),
   );
   const snap = await getDocs(q);
@@ -213,23 +278,10 @@ export async function listRecentTransactions(wsId: string, max = 200): Promise<L
   return result;
 }
 
-/** Transactions touching one account (array-contains index). */
+/** Transactions touching one account (client-side filter — index-free). */
 export async function listTransactionsForAccount(wsId: string, accountId: string, max = 200): Promise<LedgerTransaction[]> {
-  const { db } = getFirebase();
-  const q = query(
-    collection(db, "workspaces", wsId, "transactions"),
-    where("accountIds", "array-contains", accountId),
-    orderBy("date", "desc"),
-    orderBy("createdAt", "desc"),
-    limit(max),
-  );
-  const snap = await getDocs(q);
-  const result: LedgerTransaction[] = [];
-  snap.forEach((d) => {
-    const tx = transactionFromDoc(d.id, d.data() as TransactionDocData);
-    if (tx) result.push(tx);
-  });
-  return result;
+  const recent = await listRecentTransactions(wsId, max);
+  return recent.filter((tx) => tx.lines.some((l) => l.accountId === accountId));
 }
 
 /** Live subscription for the recent-ledger view. Returns an unsubscribe fn. */
@@ -243,7 +295,6 @@ export function observeRecentTransactions(
   const q = query(
     collection(db, "workspaces", wsId, "transactions"),
     orderBy("date", "desc"),
-    orderBy("createdAt", "desc"),
     limit(max),
   );
   return onSnapshot(

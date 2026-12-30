@@ -99,6 +99,28 @@ export function observeAccounts(
   );
 }
 
+/** Permanently deletes an account (audit event in the same batch). Historical ledger entries keep the account id. */
+export async function deleteAccount(args: {
+  workspaceId: string;
+  accountId: string;
+  actorUid: string;
+  name: string;
+}): Promise<void> {
+  const { db } = getFirebase();
+  const batch = writeBatch(db);
+  addAuditToBatch(
+    batch,
+    args.workspaceId,
+    args.actorUid,
+    "account.deleted",
+    "account",
+    args.accountId,
+    `Account "${args.name}" deleted`,
+  );
+  batch.delete(doc(db, "workspaces", args.workspaceId, "accounts", args.accountId));
+  await batch.commit();
+}
+
 /** Active (non-archived) accounts only. */
 export async function listActiveAccounts(wsId: string): Promise<FinancialAccount[]> {
   const { db } = getFirebase();

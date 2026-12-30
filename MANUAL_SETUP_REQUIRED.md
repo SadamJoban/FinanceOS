@@ -35,7 +35,7 @@ Console: <https://console.firebase.google.com/project/financeos-77240>
 4. Verify: the Firestore "Data" tab opens without an upgrade prompt.
 5. **Never** click "Upgrade" / "Blaze" anywhere in this console.
 
-### 1.3 Publish Firestore security rules — MANDATORY
+### 1.3 Publish Firestore security rules — MANDATORY (re-publish after every rules change)
 
 The rules file [`firestore.rules`](firestore.rules) IS the security boundary.
 Until it is published, **no data is protected**.
@@ -60,14 +60,11 @@ firebase deploy --only firestore:rules --project financeos-77240
    the Rules "Playground" denies a read of `/workspaces/wsX/transactions/x`
    when unauthenticated.
 
-### 1.4 Publish composite indexes — MANDATORY (some list views need them)
+### 1.4 Publish composite indexes — NOT REQUIRED anymore
 
-**Option A (CLI):** `firebase deploy --only firestore:indexes --project financeos-77240`
-
-**Option B (console):** no need to pre-create — when you first open the
-Transactions page with a filter, Firebase shows a console error containing a
-direct link "Create index"; click it and wait for the index to build. The
-definitions are in [`firestore.indexes.json`](firestore.indexes.json).
+All app queries use single-field ordering only (automatic indexes). The
+app never needs manual index publishing — nothing to do here. If you
+previously created indexes they can stay; they are simply unused.
 
 ### 1.5 Authorized domains for the deployed site — MANDATORY once deployed
 

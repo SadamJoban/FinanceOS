@@ -2,6 +2,8 @@
 
 import {
   collection,
+  doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -65,30 +67,65 @@ export interface SetBudgetArgs {
   note?: string;
 }
 
-/** Upserts a monthly budget (deterministic id per month+category). */
+/** Upserts a monthly budget (deterministic id per month+category).
+ * Create uses set(); an existing budget is UPDATED (never overwriting
+ * createdAt — rules require it immutable). */
 export async function setBudget(args: SetBudgetArgs): Promise<string> {
   const { db } = getFirebase();
   const budgetId = `${args.periodMonth}_${args.categoryId ?? "overall"}`;
+  const ref = workspaceDocRef(args.workspaceId, "budgets", budgetId);
+  const existing = await getDoc(ref);
   const batch = writeBatch(db);
-  batch.set(
-    workspaceDocRef(args.workspaceId, "budgets", budgetId),
-    stripUndefined({
-      workspaceId: args.workspaceId,
-      name: args.name,
-      categoryId: args.categoryId,
-      amountMinor: args.amountMinor,
-      periodMonth: args.periodMonth,
-      note: args.note,
-      archived: false,
-      createdBy: args.actorUid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    }),
-  );
-  addAuditToBatch(batch, args.workspaceId, args.actorUid, "budget.set", "budget", budgetId,
-    `Budget "${args.name}" for ${args.periodMonth} set to ${args.amountMinor}`);
+  if (existing.exists()) {
+    batch.update(
+      ref,
+      stripUndefined({
+        name: args.name,
+        categoryId: args.categoryId ?? null,
+        amountMinor: args.amountMinor,
+        note: args.note ?? null,
+        archived: false,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    addAuditToBatch(batch, args.workspaceId, args.actorUid, "budget.updated", "budget", budgetId,
+      `Budget "${args.name}" for ${args.periodMonth} updated to ${args.amountMinor}`);
+  } else {
+    batch.set(
+      ref,
+      stripUndefined({
+        workspaceId: args.workspaceId,
+        name: args.name,
+        categoryId: args.categoryId,
+        amountMinor: args.amountMinor,
+        periodMonth: args.periodMonth,
+        note: args.note,
+        archived: false,
+        createdBy: args.actorUid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    addAuditToBatch(batch, args.workspaceId, args.actorUid, "budget.set", "budget", budgetId,
+      `Budget "${args.name}" for ${args.periodMonth} set to ${args.amountMinor}`);
+  }
   await batch.commit();
   return budgetId;
+}
+
+/** Permanently deletes a budget (audit event in the same batch). */
+export async function deleteBudget(args: {
+  workspaceId: string;
+  budgetId: string;
+  actorUid: string;
+  name: string;
+}): Promise<void> {
+  const { db } = getFirebase();
+  const batch = writeBatch(db);
+  addAuditToBatch(batch, args.workspaceId, args.actorUid, "budget.deleted", "budget", args.budgetId,
+    `Budget "${args.name}" deleted`);
+  batch.delete(doc(db, "workspaces", args.workspaceId, "budgets", args.budgetId));
+  await batch.commit();
 }
 
 export async function listBudgetsForMonth(wsId: string, periodMonth: string): Promise<BudgetRecord[]> {

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Archive, ArchiveRestore, Plus } from "lucide-react";
+import { Archive, ArchiveRestore, Plus, Trash2 } from "lucide-react";
 import { useWorkspace } from "@/app/providers/WorkspaceProvider";
 import { useAuth } from "@/app/providers/AuthProvider";
 import { useAccounts, useTransactions } from "@/hooks/useLiveData";
@@ -12,7 +12,8 @@ import { EmptyState, ErrorState, SkeletonLines } from "@/components/common/State
 import { Input, Select, TextArea } from "@/components/common/Input";
 import { Modal } from "@/components/common/Modal";
 import { useToast } from "@/components/common/Toast";
-import { createAccount, updateAccount } from "@/repositories/account.repo";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { createAccount, deleteAccount, updateAccount } from "@/repositories/account.repo";
 import { describeError } from "@/services/errors";
 import { ACCOUNT_KIND_LABELS } from "@/lib/labels";
 import type { AccountKind, AccountGroup } from "@/types";
@@ -31,7 +32,10 @@ export function AccountsPage() {
   const accounts = useAccounts(activeWorkspace?.id ?? null);
   const transactions = useTransactions(activeWorkspace?.id ?? null, 500);
   const toast = useToast();
+  const { user } = useAuth();
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const currency = activeWorkspace?.currency ?? "INR";
 
   const balances = useMemo(() => {
@@ -58,6 +62,21 @@ export function AccountsPage() {
     } catch (error) {
       const info = describeError(error);
       toast.error(`${info.title}: ${info.message}`);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || !user || !activeWorkspace) return;
+    setDeleting(true);
+    try {
+      await deleteAccount({ workspaceId: activeWorkspace.id, accountId: deleteTarget.id, actorUid: user.uid, name: deleteTarget.name });
+      toast.success("Account deleted");
+      setDeleteTarget(null);
+    } catch (error) {
+      const info = describeError(error);
+      toast.error(`${info.title}: ${info.message}`);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -115,14 +134,24 @@ export function AccountsPage() {
                           {formatMoney(value, account.currency)}
                         </span>
                         {canManage && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            title={account.archived ? "Restore account" : "Archive account"}
-                            onClick={() => void toggleArchive(account.id, account.name, !account.archived)}
-                          >
-                            {account.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-                          </Button>
+                          <>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title={account.archived ? "Restore account" : "Archive account"}
+                              onClick={() => void toggleArchive(account.id, account.name, !account.archived)}
+                            >
+                              {account.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              title="Delete account"
+                              onClick={() => setDeleteTarget({ id: account.id, name: account.name })}
+                            >
+                              <Trash2 size={14} className="text-danger" />
+                            </Button>
+                          </>
                         )}
                       </div>
                     </li>
@@ -133,6 +162,20 @@ export function AccountsPage() {
           ),
         )
       )}
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void confirmDelete()}
+        loading={deleting}
+        title="Delete this account?"
+        message={
+          deleteTarget
+            ? `"${deleteTarget.name}" will be permanently removed. Existing transactions keep the account id in history (they still balance), but their labels will show as unknown account.`
+            : ""
+        }
+        confirmLabel="Delete account"
+      />
 
       {activeWorkspace && createOpen && (
         <CreateAccountModal

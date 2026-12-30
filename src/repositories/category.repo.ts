@@ -97,6 +97,28 @@ export async function updateCategory(args: {
   await updateDoc(doc(db, "workspaces", args.workspaceId, "categories", args.categoryId), updates);
 }
 
+/** Permanently deletes a category (audit event in the same batch). Historical transactions keep the category id. */
+export async function deleteCategory(args: {
+  workspaceId: string;
+  categoryId: string;
+  actorUid: string;
+  name: string;
+}): Promise<void> {
+  const { db } = getFirebase();
+  const batch = writeBatch(db);
+  addAuditToBatch(
+    batch,
+    args.workspaceId,
+    args.actorUid,
+    "category.deleted",
+    "category",
+    args.categoryId,
+    `Category "${args.name}" deleted`,
+  );
+  batch.delete(doc(db, "workspaces", args.workspaceId, "categories", args.categoryId));
+  await batch.commit();
+}
+
 export async function listCategories(wsId: string): Promise<CategoryRecord[]> {
   const { db } = getFirebase();
   const snap = await getDocs(collection(db, "workspaces", wsId, "categories"));

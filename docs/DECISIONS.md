@@ -88,3 +88,31 @@ Trust model: possession of the unguessable invitation id authorizes reading a
 pending invitation and accepting it as the signed-in user (inviters share the
 link privately; invites are revocable). Documented trade-off of the
 serverless constraint.
+
+## ADR-009: Owner-authorized editable ledger (amends ADR-003)
+
+**Context.** ADR-003 made posted transactions fully immutable (reversals
+only). The product owner explicitly requested direct editing, deletion of
+entries, and deletion of accounts/workspaces.
+
+**Decision (owner-authorized).** The ledger now supports:
+
+- **Edit** — `transactions.update` permitted for `transactions.post` holders
+  (OWNER/ADMIN/ACCOUNTANT). Identity/provenance fields are immutable by
+  rules (type, status, createdBy, createdAt, idempotencyKey, reversalOf);
+  content fields (date, note, category, lines, classification) are editable
+  and re-validated. Reversal entries stay immutable. The app writes an
+  append-only audit event in the same atomic batch as every edit.
+- **Delete** — entries, accounts, categories, budgets can be deleted by
+  permission holders; each delete is audited atomically. Historical entries
+  referencing a deleted account/category keep their ids (never re-linked).
+- **Workspace deletion** — OWNER-only full cascade (all subcollections
+  deleted in batches, profile link cleaned). Audit/idempotency delete is
+  reserved to the OWNER solely to make the cascade possible — consistent
+  with the owner already being able to delete the workspace whole.
+
+**Consequence.** Financial integrity for *normal* usage is preserved
+(engine-validated edits, audited deletes); a malicious privileged member
+could edit amounts they are authorized to manage — an accepted,
+owner-directed trade-off of the serverless architecture (documented in
+ADR-001). The audit log remains append-only evidence.
