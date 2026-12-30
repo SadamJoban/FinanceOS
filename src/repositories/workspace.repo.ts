@@ -17,6 +17,7 @@ import {
 } from "firebase/firestore";
 import { getFirebase } from "@/lib/firebase";
 import { newId } from "@/domain/id";
+import { DEFAULT_CATEGORY_SEED } from "@/lib/defaultCategories";
 import { permissionsForRole } from "@/types/security";
 import { tsToIso } from "@/services/mapper";
 
@@ -109,6 +110,20 @@ export async function createWorkspace(args: CreateWorkspaceArgs): Promise<string
     summary: `Workspace "${args.name}" created`,
     createdAt: now,
   });
+
+  // Seed default display categories in the SAME atomic batch (rules validate
+  // permissions against the post-batch membership, so this passes at creation).
+  for (const category of DEFAULT_CATEGORY_SEED) {
+    batch.set(doc(db, "workspaces", wsId, "categories", newId("cat")), {
+      workspaceId: wsId,
+      name: category.name,
+      kind: category.kind,
+      archived: false,
+      subcategories: [],
+      createdBy: args.uid,
+      createdAt: now,
+    });
+  }
 
   await batch.commit();
   return wsId;
