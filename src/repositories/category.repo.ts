@@ -15,6 +15,7 @@ import {
 import { getFirebase } from "@/lib/firebase";
 import { newId } from "@/domain/id";
 import { addAuditToBatch, workspaceDocRef } from "./workspace.repo";
+import { stripUndefined } from "@/services/mapper";
 
 export interface CategoryRecord {
   id: string;
@@ -63,15 +64,18 @@ export async function createCategory(args: CreateCategoryArgs): Promise<string> 
   const { db } = getFirebase();
   const categoryId = newId("cat");
   const batch = writeBatch(db);
-  batch.set(workspaceDocRef(args.workspaceId, "categories", categoryId), {
-    workspaceId: args.workspaceId,
-    name: args.name,
-    kind: args.kind,
-    archived: false,
-    subcategories: args.subcategories ?? [],
-    createdBy: args.actorUid,
-    createdAt: serverTimestamp(),
-  });
+  batch.set(
+    workspaceDocRef(args.workspaceId, "categories", categoryId),
+    stripUndefined({
+      workspaceId: args.workspaceId,
+      name: args.name,
+      kind: args.kind,
+      archived: false,
+      subcategories: args.subcategories ?? [],
+      createdBy: args.actorUid,
+      createdAt: serverTimestamp(),
+    }),
+  );
   addAuditToBatch(batch, args.workspaceId, args.actorUid, "category.created", "category", categoryId,
     `Category "${args.name}" created`);
   await batch.commit();
